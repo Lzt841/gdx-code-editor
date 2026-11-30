@@ -3,12 +3,15 @@ package com.lzt841.editor.completion;
 import com.badlogic.gdx.graphics.Color;
 import com.badlogic.gdx.graphics.g2d.Batch;
 import com.badlogic.gdx.graphics.g2d.BitmapFont;
+import com.badlogic.gdx.graphics.g2d.BitmapFontCache;
 import com.badlogic.gdx.graphics.g2d.GlyphLayout;
 import com.badlogic.gdx.scenes.scene2d.Actor;
 import com.badlogic.gdx.scenes.scene2d.InputEvent;
 import com.badlogic.gdx.scenes.scene2d.InputListener;
 import com.badlogic.gdx.scenes.scene2d.utils.Drawable;
 import com.badlogic.gdx.utils.Array;
+import com.badlogic.gdx.utils.ObjectMap;
+import com.lzt841.editor.internal.LiteralTextLayout;
 
 /**
  * The built-in completion list. A plain {@link Actor} that draws a scrollable list of candidates and
@@ -41,6 +44,8 @@ public class CodeCompletionPopup extends Actor {
         public float scrollbarWidth = 6f;
         public float maxWidth = 520f;
         public float minWidth = 160f;
+        /** Appended to labels/details that do not fit the row. Empty or null clips without a marker. */
+        public String ellipsis = "...";
         /**
          * Baseline nudge, matching {@code CodeEditorStyle.textBaselineOffset}. Tweak this if the row
          * text sits high or low for your font.
@@ -53,6 +58,8 @@ public class CodeCompletionPopup extends Actor {
     private final Array<CodeCompletionItem> items = new Array<>();
     private final GlyphLayout glyphLayout = new GlyphLayout();
     private final Color drawTint = new Color(Color.WHITE);
+    private final Color textTint = new Color();
+    private final ObjectMap<CodeCompletionItem, ItemLayout> itemLayouts = new ObjectMap<>();
     private CodeCompletionPopupStyle style;
     private String prefix = "";
     private int selectedIndex;
@@ -67,7 +74,7 @@ public class CodeCompletionPopup extends Actor {
         addListener(new InputListener() {
             @Override
             public boolean touchDown(InputEvent event, float x, float y, int pointer, int button) {
-                int index = indexAt(y);
+                int index = indexAt(x, y);
                 if (index < 0) {
                     return false;
                 }
@@ -77,7 +84,7 @@ public class CodeCompletionPopup extends Actor {
 
             @Override
             public void touchUp(InputEvent event, float x, float y, int pointer, int button) {
-                int index = indexAt(y);
+                int index = indexAt(x, y);
                 if (index >= 0 && index == selectedIndex && activationListener != null) {
                     activationListener.onItemActivated(items.get(index));
                 }
@@ -217,13 +224,13 @@ public class CodeCompletionPopup extends Actor {
         scrollOffset = Math.max(0, Math.min(scrollOffset, Math.max(0, items.size - visible)));
     }
 
-    /** Row index at a local y, or -1 when outside the list. */
-    private int indexAt(float localY) {
-        if (items.size == 0) {
+    /** Row index at a local position, or -1 when outside the list. */
+    private int indexAt(float localX, float localY) {
+        if (items.size == 0 || localX < 0f || localX >= getWidth() || localY < 0f || localY >= getHeight()) {
             return -1;
         }
         float fromTop = getHeight() - localY;
-        int row = (int) (fromTop / style.itemHeight);
+        int row = Math.min((int) (fromTop / style.itemHeight), getVisibleItemCount() - 1);
         if (row < 0 || row >= getVisibleItemCount()) {
             return -1;
         }
@@ -231,14 +238,20 @@ public class CodeCompletionPopup extends Actor {
         return index < items.size ? index : -1;
     }
 
-    /** Recomputes the actor size from the widest visible label. */
+    /**
+     * Recomputes size and clears cached row geometry. Call after changing style metrics, ellipsis,
+     * shared font metrics, or the array returned by {@link #getItems()}.
+     */
     public void invalidateSize() {
+        itemLayouts.clear();
+        selectedIndex = items.size == 0 ? 0 : clampIndex(selectedIndex);
+        scrollSelectionIntoView();
         float widest = style.minWidth;
         for (int i = 0; i < items.size; i++) {
             CodeCompletionItem item = items.get(i);
-            float width = measure(item.label) + style.horizontalPadding * 2f;
+            float width = measure(singleLine(item.label)) + style.horizontalPadding * 2f;
             if (!item.detail.isEmpty()) {
-                width += style.detailGap + measure(item.detail);
+                width += style.detailGap + measure(singleLine(item.detail));
             }
             widest = Math.max(widest, width);
         }
@@ -253,7 +266,7 @@ public class CodeCompletionPopup extends Actor {
         if (text == null || text.isEmpty()) {
             return 0f;
         }
-        glyphLayout.setText(style.font, text);
+        LiteralTextLayout.setText(glyphLayout, style.font, text, 0, text.length());
         return glyphLayout.width;
     }
 
@@ -262,12 +275,31 @@ public class CodeCompletionPopup extends Actor {
         if (items.size == 0) {
             return;
         }
-        applyTint(batch, parentAlpha);
+        float callerColor = batch.getPackedColor();
+        BitmapFont font = style.font;
+        Color fontColor = font.getColor();
+        float r = fontColor.r, g = fontColor.g, b = fontColor.b, a = fontColor.a;
+        float scaleX = font.getData().scaleX, scaleY = font.getData().scaleY;
+        boolean markup = font.getData().markupEnabled;
+        try {
+            applyTint(batch, parentAlpha);
+            font.getData().markupEnabled = false;
+            drawContent(batch);
+        } finally {
+            batch.setPackedColor(callerColor);
+            font.setColor(r, g, b, a);
+            font.getData().markupEnabled = markup;
+            if (font.getData().scaleX != scaleX || font.getData().scaleY != scaleY) font.getData().setScale(scaleX, scaleY);
+        }
+    }
+
+    private void drawContent(Batch batch) {
         if (style.background != null) {
             style.background.draw(batch, getX(), getY(), getWidth(), getHeight());
         }
 
         int visible = getVisibleItemCount();
+        scrollOffset = Math.max(0, Math.min(scrollOffset, Math.max(0, items.size - visible)));
         float rowWidth = getWidth() - (items.size > visible ? style.scrollbarWidth : 0f);
         for (int row = 0; row < visible; row++) {
             int index = scrollOffset + row;
@@ -306,27 +338,74 @@ public class CodeCompletionPopup extends Actor {
             + (height - style.font.getLineHeight()) * 0.5f;
         float textX = x + style.horizontalPadding;
 
-        Color labelColor = selected ? style.selectedLabelColor : colorForKind(item.kind);
-        int matchLength = matchedPrefixLength(item);
-        if (matchLength > 0) {
-            String head = item.label.substring(0, matchLength);
-            setFontColor(style.matchColor);
-            style.font.draw(batch, head, textX, baseline);
-            float headWidth = measure(head);
-            setFontColor(labelColor);
-            style.font.draw(batch, item.label.substring(matchLength), textX + headWidth, baseline);
-        } else {
-            setFontColor(labelColor);
-            style.font.draw(batch, item.label, textX, baseline);
+        ItemLayout layout = itemLayouts.get(item);
+        if (layout == null || layout.width != width || layout.scaleX != style.font.getData().scaleX
+            || layout.scaleY != style.font.getData().scaleY) {
+            layout = layoutItem(item, width);
+            itemLayouts.put(item, layout);
         }
+        Color labelColor = selected ? style.selectedLabelColor : colorForKind(item.kind);
+        BitmapFontCache cache = style.font.getCache();
+        cache.setText(layout.label.layout, textX, baseline);
+        cache.setColors(textTint.set(labelColor).mul(drawTint));
+        int matchEnd = Math.min(layout.label.sourceEnd, matchedPrefixLength(item));
+        if (matchEnd > 0) {
+            matchEnd = LiteralTextLayout.ceilBoundary(item.label, matchEnd);
+            int glyphEnd = LiteralTextLayout.glyphIndex(style.font, layout.label.source, 0, matchEnd);
+            cache.setColors(textTint.set(style.matchColor).mul(drawTint), 0, glyphEnd);
+        }
+        cache.draw(batch);
+        if (layout.detail != null) {
+            cache.setText(layout.detail.layout, x + width - style.horizontalPadding - layout.detail.layout.width, baseline);
+            cache.setColors(textTint.set(style.detailColor).mul(drawTint));
+            cache.draw(batch);
+        }
+    }
 
-        if (!item.detail.isEmpty()) {
-            float detailWidth = measure(item.detail);
-            float detailX = x + width - style.horizontalPadding - detailWidth;
-            if (detailX > textX + measure(item.label) + style.detailGap * 0.5f) {
-                setFontColor(style.detailColor);
-                style.font.draw(batch, item.detail, detailX, baseline);
-            }
+    private ItemLayout layoutItem(CodeCompletionItem item, float width) {
+        float available = Math.max(0f, width - style.horizontalPadding * 2f);
+        FittedText label = fit(singleLine(item.label), available);
+        float detailWidth = available - label.layout.width - style.detailGap;
+        FittedText detail = !item.detail.isEmpty() && detailWidth > 0f ? fit(singleLine(item.detail), detailWidth) : null;
+        return new ItemLayout(width, style.font.getData().scaleX, style.font.getData().scaleY, label, detail);
+    }
+
+    private FittedText fit(String value, float width) {
+        GlyphLayout layout = new GlyphLayout();
+        LiteralTextLayout.setText(layout, style.font, value, 0, value.length());
+        if (layout.width <= width) return new FittedText(layout, value, value.length());
+        String marker = style.ellipsis == null ? "" : singleLine(style.ellipsis);
+        int markerEnd = LiteralTextLayout.fittingEnd(style.font, marker, 0, marker.length(), width, glyphLayout);
+        marker = marker.substring(0, markerEnd);
+        float markerWidth = measure(marker);
+        int end = LiteralTextLayout.fittingEnd(style.font, value, 0, value.length(), width - markerWidth, glyphLayout);
+        // Measure the joined run too: the font can kern the last source glyph against the marker.
+        while (true) {
+            String display = value.substring(0, end) + marker;
+            LiteralTextLayout.setText(layout, style.font, display, 0, display.length());
+            if (layout.width <= width || end == 0) return new FittedText(layout, value, end);
+            end = LiteralTextLayout.floorBoundary(value, end - 1);
+        }
+    }
+
+    private static String singleLine(String text) {
+        return text.replace('\r', ' ').replace('\n', ' ');
+    }
+
+    private static final class FittedText {
+        final GlyphLayout layout;
+        final String source;
+        final int sourceEnd;
+        FittedText(GlyphLayout layout, String source, int sourceEnd) {
+            this.layout = layout; this.source = source; this.sourceEnd = sourceEnd;
+        }
+    }
+
+    private static final class ItemLayout {
+        final float width, scaleX, scaleY;
+        final FittedText label, detail;
+        ItemLayout(float width, float scaleX, float scaleY, FittedText label, FittedText detail) {
+            this.width = width; this.scaleX = scaleX; this.scaleY = scaleY; this.label = label; this.detail = detail;
         }
     }
 

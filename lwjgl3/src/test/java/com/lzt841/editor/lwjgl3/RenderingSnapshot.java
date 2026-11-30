@@ -13,12 +13,19 @@ import com.badlogic.gdx.graphics.g2d.BitmapFont;
 import com.badlogic.gdx.graphics.g2d.freetype.FreeTypeFontGenerator;
 import com.badlogic.gdx.graphics.glutils.FrameBuffer;
 import com.badlogic.gdx.scenes.scene2d.Stage;
+import com.badlogic.gdx.scenes.scene2d.Group;
 import com.badlogic.gdx.scenes.scene2d.ui.Label;
+import com.badlogic.gdx.scenes.scene2d.utils.BaseDrawable;
+import com.badlogic.gdx.utils.Array;
 import com.badlogic.gdx.utils.ScreenUtils;
 import com.badlogic.gdx.utils.viewport.ScreenViewport;
 import com.lzt841.editor.CodeDiagnostic;
 import com.lzt841.editor.CodeDiagnosticSeverity;
 import com.lzt841.editor.CodeEditor;
+import com.lzt841.editor.completion.CodeCompletionItem;
+import com.lzt841.editor.completion.CodeCompletionItemKind;
+import com.lzt841.editor.completion.CodeCompletionPopup;
+import com.lzt841.editor.hints.CodeHintPanel;
 import com.lzt841.editor.render.CodeEditorRowRenderContext;
 import com.lzt841.editor.render.CodeEditorRowRenderer;
 import com.lzt841.editor.render.CodeWhitespaceMode;
@@ -57,7 +64,7 @@ public final class RenderingSnapshot extends ApplicationAdapter {
         stage.getViewport().update(WIDTH, HEIGHT, true);
         buffer = new FrameBuffer(Pixmap.Format.RGBA8888, WIDTH, HEIGHT, false);
 
-        CodeEditor dark = panel(24, 525, false, "All whitespace / trailing tint / rulers at 40 and 60");
+        CodeEditor dark = panel(24, 525, false, "Whitespace / trailing tint / rulers 40 and 60");
         dark.setText("// TODO: Custom underline and alternating row backgrounds\n"
             + "public void render() {\n"
             + "\tString message = \"Spaces and tabs\";   \n"
@@ -67,7 +74,7 @@ public final class RenderingSnapshot extends ApplicationAdapter {
             + "} // return arrows mark real newlines\n");
         dark.addRowRenderer(reviewLayer());
 
-        CodeEditor light = panel(744, 525, true, "Selection whitespace / light theme / real line breaks");
+        CodeEditor light = panel(744, 525, true, "Selection mode / light theme / line breaks");
         light.setText("// Only selected spaces get dots in SELECTION mode.\n"
             + "public void render() {\n"
             + "\tString text = \"Select this text\";\n"
@@ -76,7 +83,7 @@ public final class RenderingSnapshot extends ApplicationAdapter {
         light.setWhitespaceMode(CodeWhitespaceMode.SELECTION);
         light.setSelection(1, 0, 3, 25);
 
-        CodeEditor wrapped = panel(24, 45, false, "Soft wrapping / continuation indent / zoom 1.25x");
+        CodeEditor wrapped = panel(24, 45, false, "Soft wrap / continuation indent / zoom 1.25x");
         wrapped.setWrapEnabled(true);
         wrapped.setWrapContinuationIndentEnabled(true);
         wrapped.setWrapContinuationIndentColumns(1);
@@ -87,7 +94,7 @@ public final class RenderingSnapshot extends ApplicationAdapter {
             + "}\n");
         wrapped.addRowRenderer(reviewLayer());
 
-        CodeEditor folded = panel(744, 45, false, "Collapsed suffix / diagnostics / custom review overlays");
+        CodeEditor folded = panel(744, 45, false, "Fold suffix / diagnostics / custom overlays");
         folded.setText("// TODO: Folded closing text keeps its own decorations\n"
             + "public void folded() {\n"
             + "\tString hidden = \"not drawn\";\n"
@@ -165,9 +172,117 @@ public final class RenderingSnapshot extends ApplicationAdapter {
         };
     }
 
+    private void createPopupScenes() {
+        CodeEditor completions = panel(24, 525, false, "Completion / fitted labels / details and scrollbar");
+        completions.setText("// Candidate labels fit the available width.\n"
+            + "// Matching prefix keeps the font's original kerning.\n"
+            + "renderer.render\n");
+        CodeCompletionPopup popup = completionPopup(60f, 570f, 590f);
+        popup.setItems(Array.with(
+            CodeCompletionItem.of("renderFrame", CodeCompletionItemKind.METHOD, "void (Camera, float)"),
+            CodeCompletionItem.of("renderWithAnExtremelyLongDescriptiveNameAndAdditionalConfigurationParameters",
+                CodeCompletionItemKind.METHOD, "RenderPipeline"),
+            CodeCompletionItem.of("renderOverlay", CodeCompletionItemKind.METHOD,
+                "OverlayContextWithAnExtremelyLongDescriptiveTypeName"),
+            CodeCompletionItem.of("renderTarget", CodeCompletionItemKind.FIELD, "FrameBuffer"),
+            CodeCompletionItem.of("renderWidth", CodeCompletionItemKind.FIELD, "int"),
+            CodeCompletionItem.of("renderHeight", CodeCompletionItemKind.FIELD, "int")), "render");
+        stage.addActor(popup);
+
+        CodeEditor signature = panel(744, 525, false, "Signature hint / CRLF, blank lines and wrapped highlight");
+        signature.setText("// Highlight offsets refer to the original source.\n"
+            + "// Hard breaks and wrapping preserve parameter colours.\n"
+            + "buildScene(camera, context, true);\n");
+        String signatureText = "buildScene(\r\n  Camera camera,\r\n\r\n"
+            + "  RenderContext contextWithOptionalPostProcessing,\r\n  boolean enableLighting\r\n)";
+        int from = signatureText.indexOf("RenderContext");
+        CodeHintPanel hint = hintPanel(signature, 780f, 550f, 380f);
+        hint.setText(signatureText, from, signatureText.indexOf(',', from));
+        stage.addActor(hint);
+
+        CodeEditor faded = panel(24, 45, false, "Parent alpha 0.45 / editor, completion and hint");
+        faded.setText("// All three actors belong to the same faded Group.\n"
+            + "renderer.renderFrame(camera, delta);\n");
+        Group parent = new Group();
+        parent.setTransform(false);
+        parent.getColor().a = 0.45f;
+        stage.addActor(parent);
+        parent.addActor(faded);
+        CodeCompletionPopup fadedPopup = completionPopup(60f, 150f, 590f);
+        fadedPopup.setItems(Array.with(
+            CodeCompletionItem.of("renderFrame", CodeCompletionItemKind.METHOD, "void"),
+            CodeCompletionItem.of("renderOverlay", CodeCompletionItemKind.METHOD, "Overlay")), "render");
+        parent.addActor(fadedPopup);
+        CodeHintPanel fadedHint = hintPanel(faded, 60f, 80f, 590f);
+        fadedHint.setText("renderFrame(Camera camera, float delta)", 12, 25);
+        parent.addActor(fadedHint);
+
+        CodeEditor literal = panel(744, 45, false, "Shared markup font / code and provider text stay literal");
+        literal.setText("// The host font has markupEnabled = true.\n"
+            + "String tags = \"[RED]literal[]\";\n"
+            + "String brackets = \"[[ and [#00ff00]visible[]\";\n");
+        CodeHintPanel literalHint = hintPanel(literal, 780f, 150f, 580f);
+        String literalText = "Provider: [RED]literal[]\n"
+            + "No colour markup is consumed.\n"
+            + "Active argument: [#00ff00]context[]";
+        literalHint.setText(literalText, literalText.indexOf("[#00ff00]"), literalText.length());
+        stage.addActor(literalHint);
+    }
+
+    private CodeCompletionPopup completionPopup(float x, float y, float maxWidth) {
+        CodeCompletionPopup.CodeCompletionPopupStyle style = new CodeCompletionPopup.CodeCompletionPopupStyle();
+        style.font = font;
+        style.maxWidth = maxWidth;
+        style.maxVisibleItems = 4;
+        style.itemHeight = 32f;
+        style.textBaselineOffset = -3f;
+        style.background = solid(new Color(0.1f, 0.15f, 0.22f, 1f));
+        style.selection = solid(new Color(0.18f, 0.3f, 0.45f, 1f));
+        style.scrollbarTrack = solid(new Color(0.06f, 0.09f, 0.14f, 1f));
+        style.scrollbarKnob = solid(new Color(0.4f, 0.5f, 0.6f, 1f));
+        CodeCompletionPopup popup = new CodeCompletionPopup(style);
+        popup.setPosition(x, y);
+        popup.setVisible(true);
+        return popup;
+    }
+
+    private CodeHintPanel hintPanel(CodeEditor editor, float x, float y, float maxWidth) {
+        CodeHintPanel.CodeHintPanelStyle style = CodeHintPanel.styleFrom(editor);
+        style.maxWidth = maxWidth;
+        style.verticalPadding = 10f;
+        style.textBaselineOffset = -3f;
+        style.background = solid(new Color(0.1f, 0.15f, 0.22f, 1f));
+        CodeHintPanel panel = new CodeHintPanel(style);
+        panel.setPosition(x, y);
+        panel.setVisible(true);
+        return panel;
+    }
+
+    private BaseDrawable solid(final Color color) {
+        return new BaseDrawable() {
+            private final Color tint = new Color();
+            @Override public void draw(Batch batch, float x, float y, float width, float height) {
+                float packed = batch.getPackedColor();
+                try {
+                    batch.setColor(tint.set(color).mul(batch.getColor()));
+                    batch.draw(pixel, x, y, width, height);
+                } finally { batch.setPackedColor(packed); }
+            }
+        };
+    }
+
     @Override public void render() {
         if (captured) return;
         captured = true;
+        capture("rendering-effects.png");
+        stage.clear();
+        font.getData().markupEnabled = true;
+        createPopupScenes();
+        capture("popup-effects.png");
+        Gdx.app.exit();
+    }
+
+    private void capture(String name) {
         buffer.begin();
         stage.getViewport().apply();
         ScreenUtils.clear(0.025f, 0.035f, 0.055f, 1f);
@@ -175,12 +290,11 @@ public final class RenderingSnapshot extends ApplicationAdapter {
         stage.draw();
         Pixmap snapshot = Pixmap.createFromFrameBuffer(0, 0, WIDTH, HEIGHT);
         buffer.end();
-        com.badlogic.gdx.files.FileHandle output = Gdx.files.absolute(outputFolder).child("rendering-effects.png");
+        com.badlogic.gdx.files.FileHandle output = Gdx.files.absolute(outputFolder).child(name);
         output.parent().mkdirs();
         PixmapIO.writePNG(output, snapshot, -1, true);
         snapshot.dispose();
         System.out.println("Rendering snapshot: " + output.path());
-        Gdx.app.exit();
     }
 
     @Override public void dispose() {

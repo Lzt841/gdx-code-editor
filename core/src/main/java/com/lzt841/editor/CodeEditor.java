@@ -50,6 +50,7 @@ import com.lzt841.editor.input.CodeEditorInteractionContext;
 import com.lzt841.editor.input.CodeEditorInteractionListener;
 import com.lzt841.editor.input.CodeEditorInteractionMode;
 import com.lzt841.editor.input.CodeEditorOnscreenKeyboard;
+import com.lzt841.editor.internal.LiteralTextLayout;
 import com.lzt841.editor.structure.BraceCodeStructureProvider;
 import com.lzt841.editor.structure.CodeFoldRegion;
 import com.lzt841.editor.structure.CodeStructureInfo;
@@ -4190,11 +4191,19 @@ public class CodeEditor extends Widget {
         // Scene2D leaves the previous sibling's batch colour in place, so the editor sets its own tint for
         // drawables and images and gives the caller its colour back afterwards.
         float callerColor = batch.getPackedColor();
+        BitmapFont font = style.font;
+        Color fontColor = font.getColor();
+        float fontR = fontColor.r, fontG = fontColor.g, fontB = fontColor.b, fontA = fontColor.a;
+        boolean markup = font.getData().markupEnabled;
         batch.setColor(drawTint);
         try {
+            // Code is literal text even when the host shares a font with markup-enabled UI labels.
+            font.getData().markupEnabled = false;
             drawTintedContent(batch);
         } finally {
             batch.setPackedColor(callerColor);
+            font.setColor(fontR, fontG, fontB, fontA);
+            font.getData().markupEnabled = markup;
         }
     }
 
@@ -8162,12 +8171,14 @@ public class CodeEditor extends Widget {
                 Color fontColor = style.font.getColor();
                 float r = fontColor.r, g = fontColor.g, b = fontColor.b, a = fontColor.a;
                 float scaleX = style.font.getData().scaleX, scaleY = style.font.getData().scaleY;
+                boolean markup = style.font.getData().markupEnabled;
                 try {
                     if (foreground) renderers[i].drawForeground(batch, rowRenderContext);
                     else renderers[i].drawBackground(batch, rowRenderContext);
                 } finally {
                     batch.setPackedColor(packed);
                     style.font.setColor(r, g, b, a);
+                    style.font.getData().markupEnabled = markup;
                     if (style.font.getData().scaleX != scaleX || style.font.getData().scaleY != scaleY) {
                         style.font.getData().setScale(scaleX, scaleY);
                     }
@@ -9781,13 +9792,21 @@ public class CodeEditor extends Widget {
             return;
         }
         selectionHandleOverlay.setBounds(0f, 0f, stage.getWidth(), stage.getHeight());
-        selectionHandleOverlay.setVisible(shouldShowTouchHandles()
-            && hasSelectionHandleDrawable()
-            && (getSelectionRange() != null || shouldShowTransientCaretHandle())
-            && isVisible());
+        selectionHandleOverlay.setVisible(isSelectionHandleOverlayActive());
         if (selectionHandleOverlay.isVisible()) {
             selectionHandleOverlay.toFront();
         }
+    }
+
+    /** Checked at draw/hit time too: a host may hide a parent after this frame's act. */
+    private boolean isSelectionHandleOverlayActive() {
+        if (getStage() == null || selectionHandleOverlay.getStage() != getStage()
+            || !shouldShowTouchHandles() || !hasSelectionHandleDrawable()
+            || (getSelectionRange() == null && !shouldShowTransientCaretHandle())) return false;
+        for (Actor actor = this; actor != null; actor = actor.getParent()) {
+            if (!actor.isVisible() || actor.getColor().a <= 0f) return false;
+        }
+        return true;
     }
 
     private Vector2 getStageOrigin() {
@@ -9796,6 +9815,7 @@ public class CodeEditor extends Widget {
     }
 
     private boolean beginSelectionHandleOverlayDrag(float stageX, float stageY) {
+        if (!isSelectionHandleOverlayActive()) return false;
         Vector2 local = stageToLocalHandleCoordinates(stageX, stageY);
         lastDragX = local.x;
         lastDragY = local.y;
@@ -9803,6 +9823,10 @@ public class CodeEditor extends Widget {
     }
 
     private void updateSelectionHandleOverlayDrag(float stageX, float stageY) {
+        if (!isSelectionHandleOverlayActive()) {
+            clearHandleDragState();
+            return;
+        }
         Vector2 local = stageToLocalHandleCoordinates(stageX, stageY);
         lastDragX = local.x;
         lastDragY = local.y;
@@ -11197,7 +11221,7 @@ public class CodeEditor extends Widget {
         float originalScaleY = style.font.getData().scaleY;
         style.font.getData().setScale(getEffectiveFontScaleX(), getEffectiveFontScaleY());
         try {
-            glyphLayout.setText(style.font, text);
+            LiteralTextLayout.setText(glyphLayout, style.font, text, 0, text.length());
             return glyphLayout.width;
         } finally {
             style.font.getData().setScale(originalScaleX, originalScaleY);
@@ -12337,7 +12361,8 @@ public class CodeEditor extends Widget {
 
         @Override
         public Actor hit(float x, float y, boolean touchable) {
-            if (!isVisible() || (touchable && getTouchable() != com.badlogic.gdx.scenes.scene2d.Touchable.enabled)) {
+            if (!isVisible() || !isSelectionHandleOverlayActive()
+                || (touchable && getTouchable() != com.badlogic.gdx.scenes.scene2d.Touchable.enabled)) {
                 return null;
             }
             return isStagePositionNearSelectionHandle(x, y) ? this : null;
@@ -12345,15 +12370,19 @@ public class CodeEditor extends Widget {
 
         @Override
         public void draw(Batch batch, float parentAlpha) {
-            if (!isVisible()) {
+            if (!isVisible() || !isSelectionHandleOverlayActive() || parentAlpha <= 0f) {
                 return;
             }
             Vector2 stageOrigin = getStageOrigin();
-            // The overlay sits on the stage root, outside the editor's parents, so it borrows the tint the
-            // editor was last drawn with and fades together with it.
+            // The root's alpha is already in parentAlpha. Only include editor ancestors below the
+            // overlay's parent, and compute them now so hidden/culled editor draws cannot leave stale tint.
+            Color editorColor = CodeEditor.this.getColor();
+            float alpha = editorColor.a;
+            for (Actor ancestor = CodeEditor.this.getParent(); ancestor != null && ancestor != getParent();
+                ancestor = ancestor.getParent()) alpha *= ancestor.getColor().a;
             Color own = getColor();
             float callerColor = batch.getPackedColor();
-            batch.setColor(drawTint.r * own.r, drawTint.g * own.g, drawTint.b * own.b, drawTint.a * own.a * parentAlpha);
+            batch.setColor(editorColor.r * own.r, editorColor.g * own.g, editorColor.b * own.b, alpha * own.a * parentAlpha);
             try {
                 drawSelectionHandles(batch, stageOrigin.x, stageOrigin.y);
             } finally {

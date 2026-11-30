@@ -9,10 +9,21 @@ import com.badlogic.gdx.graphics.Texture;
 import com.badlogic.gdx.graphics.TextureData;
 import com.badlogic.gdx.graphics.g2d.Batch;
 import com.badlogic.gdx.graphics.g2d.BitmapFont;
+import com.badlogic.gdx.graphics.g2d.GlyphLayout;
 import com.badlogic.gdx.graphics.g2d.TextureRegion;
 import com.badlogic.gdx.math.Matrix4;
+import com.badlogic.gdx.scenes.scene2d.Actor;
+import com.badlogic.gdx.scenes.scene2d.Group;
+import com.badlogic.gdx.scenes.scene2d.InputListener;
+import com.badlogic.gdx.scenes.scene2d.Stage;
 import com.badlogic.gdx.scenes.scene2d.utils.BaseDrawable;
 import com.badlogic.gdx.utils.Array;
+import com.badlogic.gdx.utils.GdxNativesLoader;
+import com.badlogic.gdx.utils.viewport.ScreenViewport;
+import com.lzt841.editor.completion.CodeCompletionItem;
+import com.lzt841.editor.completion.CodeCompletionPopup;
+import com.lzt841.editor.hints.CodeHintPanel;
+import com.lzt841.editor.internal.LiteralTextLayout;
 import com.lzt841.editor.highlight.BuiltinCodeHighlighters;
 import com.lzt841.editor.highlight.CodeTextStyle;
 import com.lzt841.editor.highlight.CodeHighlightSpan;
@@ -36,6 +47,7 @@ public class CodeEditorRenderingTest {
     private final Array<Row> rows = new Array<>();
 
     @Before public void createEditor() {
+        GdxNativesLoader.load();
         previousGl = Gdx.gl;
         previousGl20 = Gdx.gl20;
         previousGraphics = Gdx.graphics;
@@ -350,6 +362,7 @@ public class CodeEditorRenderingTest {
                 batch.setColor(Color.RED);
                 editor.getStyle().font.setColor(Color.GREEN);
                 editor.getStyle().font.getData().setScale(5f);
+                editor.getStyle().font.getData().markupEnabled = true;
             }
         });
         editor.addRowRenderer(new CodeEditorRowRenderer() {
@@ -357,6 +370,7 @@ public class CodeEditorRenderingTest {
                 assertEquals(Color.WHITE, batch.getColor());
                 assertEquals(1f, editor.getStyle().font.getData().scaleX, 0f);
                 assertNotEquals(Color.GREEN, editor.getStyle().font.getColor());
+                assertFalse(editor.getStyle().font.getData().markupEnabled);
             }
         });
         draw("text\nnext");
@@ -368,6 +382,7 @@ public class CodeEditorRenderingTest {
                 batch.setColor(Color.RED);
                 editor.getStyle().font.setColor(Color.GREEN);
                 editor.getStyle().font.getData().setScale(5f);
+                editor.getStyle().font.getData().markupEnabled = true;
                 throw new IllegalStateException("expected");
             }
         };
@@ -377,6 +392,7 @@ public class CodeEditorRenderingTest {
         assertEquals(Color.WHITE, recording.color);
         assertEquals(1f, editor.getStyle().font.getData().scaleX, 0f);
         assertNotEquals(Color.GREEN, editor.getStyle().font.getColor());
+        assertFalse(editor.getStyle().font.getData().markupEnabled);
         assertTrue(editor.removeRowRenderer(bad));
         captureRows();
         draw();
@@ -787,7 +803,7 @@ public class CodeEditorRenderingTest {
         panel.draw(recording.batch, 0.5f);
         assertTrue(recording.glyphs.size > 0);
         for (GlyphDraw glyph : recording.glyphs) assertEquals(0.25f, glyph.color.a, 0.01f);
-        assertEquals(0.25f, recording.color.a, 0.01f);
+        assertEquals("the hint panel restores the caller tint", Color.WHITE, recording.color);
 
         recording.glyphs.clear();
         recording.batch.setColor(Color.WHITE);
@@ -800,6 +816,413 @@ public class CodeEditorRenderingTest {
         popup.draw(recording.batch, 0.3f);
         assertTrue(recording.glyphs.size > 0);
         for (GlyphDraw glyph : recording.glyphs) assertEquals(0.3f, glyph.color.a, 0.01f);
+    }
+
+    @Test public void hintHighlightKeepsSourceOffsetsAfterHardAndSoftBreaks() {
+        CodeHintPanel panel = hintPanel();
+        panel.getStyle().maxWidth = 56f; // Five 8-pixel characters plus padding.
+        String text = "alpha\r\n\nbeta gamma\rdelta";
+        int from = text.indexOf("gamma");
+        panel.setText(text, from, from + 5);
+        panel.draw(recording.batch, 1f);
+        assertEquals("only gamma is highlighted after CRLF, blank lines, wrapping and CR", 5,
+            glyphsInColor(panel.getStyle().highlightColor));
+        for (int i = 0; i < recording.glyphs.size; i++) {
+            if (close(panel.getStyle().highlightColor, recording.glyphs.get(i).color)) {
+                assertEquals("gamma starts at the row's left edge", panel.getStyle().horizontalPadding,
+                    recording.glyphs.get(i).x, 0.01f);
+                break;
+            }
+        }
+    }
+
+    @Test public void hintHighlightDoesNotChangeKerningOrGlyphPositions() {
+        editor.getStyle().font.getData().getGlyph('A').setKerning('V', -3);
+        CodeHintPanel panel = hintPanel();
+        panel.setText("AVA");
+        panel.draw(recording.batch, 1f);
+        float[] positions = new float[recording.glyphs.size];
+        for (int i = 0; i < positions.length; i++) positions[i] = recording.glyphs.get(i).x;
+        recording.glyphs.clear();
+        panel.setText("AVA", 1, 2);
+        panel.draw(recording.batch, 1f);
+        assertEquals(positions.length, recording.glyphs.size);
+        for (int i = 0; i < positions.length; i++) assertEquals(positions[i], recording.glyphs.get(i).x, 0.001f);
+        assertEquals(1, glyphsInColor(panel.getStyle().highlightColor));
+    }
+
+    @Test public void hintWrappingNeverSplitsSurrogatePairs() {
+        BitmapFont.BitmapFontData data = editor.getStyle().font.getData();
+        data.setGlyph('\uD83D', data.getGlyph('x'));
+        data.setGlyph('\uDE00', data.getGlyph('y'));
+        CodeHintPanel panel = hintPanel();
+        panel.getStyle().maxWidth = 56f;
+        panel.setText("aaaa\uD83D\uDE00b");
+        panel.draw(recording.batch, 1f);
+        assertEquals(7, recording.glyphs.size);
+        assertEquals("both halves of the emoji remain on one visual row", recording.glyphs.get(4).y,
+            recording.glyphs.get(5).y, 0.001f);
+    }
+
+    @Test public void hintAndCompletionTreatSharedFontMarkupAsLiteralText() {
+        BitmapFont font = editor.getStyle().font;
+        font.getData().markupEnabled = true;
+        String text = "[RED]a[]";
+        CodeHintPanel panel = hintPanel();
+        panel.setText(text);
+        panel.draw(recording.batch, 1f);
+        assertEquals(text.length(), recording.glyphs.size);
+        assertTrue(font.getData().markupEnabled);
+        recording.glyphs.clear();
+        CodeCompletionPopup popup = popup();
+        popup.setItems(Array.with(CodeCompletionItem.of(text)), "[R");
+        popup.draw(recording.batch, 1f);
+        assertEquals(text.length(), recording.glyphs.size);
+        assertTrue(font.getData().markupEnabled);
+    }
+
+    @Test public void editorRestoresSharedFontColorAndRendersBracketsLiterally() {
+        BitmapFont font = editor.getStyle().font;
+        font.setColor(0.12f, 0.34f, 0.56f, 0.78f);
+        Color before = new Color(font.getColor());
+        font.getData().markupEnabled = true;
+        captureRows();
+        draw("[RED]a[]");
+        assertEquals(8, textGlyphs().size);
+        assertEquals(before, font.getColor());
+        assertTrue(font.getData().markupEnabled);
+    }
+
+    @Test public void popupAndHintRestoreBatchAndSharedFontAfterDrawing() {
+        Color caller = new Color(0.2f, 0.4f, 0.6f, 0.8f);
+        Color fontColor = new Color(0.11f, 0.22f, 0.33f, 0.44f);
+        recording.batch.setColor(caller);
+        editor.getStyle().font.setColor(fontColor);
+        CodeHintPanel panel = hintPanel();
+        panel.setText("hint", 1, 3);
+        panel.draw(recording.batch, 0.5f);
+        assertColor(caller, recording.color);
+        assertEquals(fontColor, editor.getStyle().font.getColor());
+        CodeCompletionPopup popup = popup();
+        popup.setItems(Array.with(CodeCompletionItem.of("alpha")), "al");
+        popup.draw(recording.batch, 0.5f);
+        assertColor(caller, recording.color);
+        assertEquals(fontColor, editor.getStyle().font.getColor());
+    }
+
+    @Test public void completionLabelFitsTheRowAndKeepsMatchedPrefixKerning() {
+        BitmapFont font = editor.getStyle().font;
+        font.getData().getGlyph('A').setKerning('V', -3);
+        font.getData().getGlyph('.').u = 0.5f;
+        CodeCompletionPopup popup = popup();
+        popup.getStyle().maxWidth = 88f;
+        popup.setItems(Array.with(CodeCompletionItem.of("AVeryLongCompletionName")), "A");
+        popup.draw(recording.batch, 1f);
+        assertTrue(recording.glyphs.size > 2);
+        assertEquals(13f, recording.glyphs.get(1).x, 0.001f); // Padding 8 + advance 8 - kerning 3.
+        for (GlyphDraw glyph : recording.glyphs) {
+            assertTrue("label glyph stays inside the right padding", glyph.x + 8f <= 80f + 0.01f);
+        }
+        assertEquals("the fitted prefix and three dots use the available width", 9, recording.glyphs.size);
+        for (int i = recording.glyphs.size - 3; i < recording.glyphs.size; i++) {
+            assertEquals("the last three glyphs are ellipsis dots", 0.5f, recording.glyphs.get(i).u, 0f);
+        }
+    }
+
+    @Test public void hintLayoutDoesNotRemeasureEveryPrefixOrEveryFrame() {
+        final int[] measured = {0};
+        BitmapFont.BitmapFontData data = new BitmapFont.BitmapFontData() {
+            @Override public void getGlyphs(GlyphLayout.GlyphRun run, CharSequence text, int start, int end,
+                BitmapFont.Glyph lastGlyph) {
+                measured[0] += end - start;
+                super.getGlyphs(run, text, start, end, lastGlyph);
+            }
+        };
+        data.lineHeight = 16f;
+        data.capHeight = 12f;
+        data.spaceXadvance = 8f;
+        data.setGlyph('a', editor.getStyle().font.getData().getGlyph('a'));
+        CodeHintPanel.CodeHintPanelStyle style = new CodeHintPanel.CodeHintPanelStyle();
+        style.font = new BitmapFont(data, new TextureRegion(pixel), false);
+        style.maxWidth = 40000f;
+        CodeHintPanel panel = new CodeHintPanel(style);
+        panel.setText(repeat('a', 2048));
+        assertTrue("layout work is bounded for a long unwrapped hint", measured[0] < 2048 * 24);
+        int afterLayout = measured[0];
+        panel.draw(recording.batch, 1f);
+        panel.draw(recording.batch, 0.4f);
+        panel.setText(panel.getText(), 0, 2);
+        panel.draw(recording.batch, 1f);
+        assertEquals("drawing and changing only the highlight reuse the cached layout", afterLayout, measured[0]);
+    }
+
+    @Test public void selectionOverlayDoesNotMultiplyRootAlphaTwiceAndUsesCurrentAncestors() {
+        try (HandleScene scene = new HandleScene()) {
+            scene.stage.getRoot().getColor().a = 0.5f;
+            scene.parent.getColor().a = 0.6f;
+            editor.getColor().a = 0.8f;
+            editor.draw(recording.batch, 0.3f);
+            recording.rects.clear();
+            scene.overlay.draw(recording.batch, 0.5f);
+            assertEquals(2, recording.rects.size);
+            for (Rect rect : recording.rects) assertEquals(0.24f, rect.color.a, 0.01f);
+            scene.parent.getColor().a = 0.2f;
+            recording.rects.clear();
+            scene.overlay.draw(recording.batch, 0.5f);
+            for (Rect rect : recording.rects) assertEquals(0.08f, rect.color.a, 0.01f);
+        }
+    }
+
+    @Test public void selectionOverlayStopsDrawingAndHitTestingWhenAnAncestorIsHidden() {
+        try (HandleScene scene = new HandleScene()) {
+            scene.overlay.draw(recording.batch, 1f);
+            assertEquals(2, recording.rects.size);
+            Rect handle = recording.rects.first();
+            float x = handle.x + handle.width / 2f, y = handle.y + handle.height / 2f;
+            assertSame(scene.overlay, scene.overlay.hit(x, y, true));
+            scene.parent.setVisible(false);
+            assertNull("hiding a parent immediately stops overlay input", scene.overlay.hit(x, y, true));
+            recording.rects.clear();
+            scene.overlay.draw(recording.batch, 1f);
+            assertEquals(0, recording.rects.size);
+        }
+    }
+
+    @Test public void literalFittingUsesTheLastCompleteCodePointThatFits() {
+        BitmapFont font = editor.getStyle().font;
+        font.getData().setGlyph('\uD83D', font.getData().getGlyph('x'));
+        font.getData().setGlyph('\uDE00', font.getData().getGlyph('y'));
+        String text = "\uD83D\uDE00a\uD83D\uDE00bc";
+        GlyphLayout scratch = new GlyphLayout();
+        for (int width = 0; width <= 64; width++) {
+            int expected = 0;
+            for (int end = 0; end <= text.length();) {
+                LiteralTextLayout.setText(scratch, font, text, 0, end);
+                if (scratch.width <= width) expected = end;
+                if (end == text.length()) break;
+                end += Character.charCount(text.codePointAt(end));
+            }
+            assertEquals("last complete prefix at width " + width, expected,
+                LiteralTextLayout.fittingEnd(font, text, 0, text.length(), width, scratch));
+        }
+    }
+
+    @Test public void hintKeepsBlankAndTrailingSourceLines() {
+        CodeHintPanel panel = hintPanel();
+        panel.setText("a\r\n\nb\r", 4, 5);
+        panel.draw(recording.batch, 1f);
+        assertEquals(2, recording.glyphs.size);
+        assertEquals(1, glyphsInColor(panel.getStyle().highlightColor));
+        float line = editor.getStyle().font.getLineHeight() + panel.getStyle().lineSpacing;
+        assertEquals(line * 4f + panel.getStyle().verticalPadding * 2f, panel.getHeight(), 0.001f);
+        assertEquals(line * 2f, recording.glyphs.get(0).y - recording.glyphs.get(1).y, 0.001f);
+    }
+
+    @Test public void hintHighlightExpandsSurrogateBoundariesAndSkipsUndrawableCharacters() {
+        BitmapFont.BitmapFontData data = editor.getStyle().font.getData();
+        data.setGlyph('\uD83D', data.getGlyph('x'));
+        data.setGlyph('\uDE00', data.getGlyph('y'));
+        CodeHintPanel panel = hintPanel();
+        panel.setText("a\u2603\uD83D\uDE00b", 3, 4);
+        panel.draw(recording.batch, 1f);
+        assertEquals(4, recording.glyphs.size);
+        assertEquals(2, glyphsInColor(panel.getStyle().highlightColor));
+        recording.glyphs.clear();
+        data.missingGlyph = data.getGlyph('?');
+        panel.invalidateLayout();
+        panel.setText(panel.getText(), 1, 2);
+        panel.draw(recording.batch, 1f);
+        assertEquals(5, recording.glyphs.size);
+        assertEquals(1, glyphsInColor(panel.getStyle().highlightColor));
+    }
+
+    @Test public void hintRefreshesStyleMetricsAndSharedFontScaleForUnchangedText() {
+        CodeHintPanel panel = hintPanel();
+        panel.setText("abcdefgh");
+        panel.getStyle().maxWidth = 48f;
+        panel.setText(panel.getText(), 1, 2);
+        assertEquals(48f, panel.getWidth(), 0.001f);
+        assertEquals(46f, panel.getHeight(), 0.001f);
+        editor.getStyle().font.getData().setScale(2f);
+        panel.draw(recording.batch, 1f);
+        assertEquals(146f, panel.getHeight(), 0.001f);
+        assertEquals(8, recording.glyphs.size);
+        assertEquals(1, glyphsInColor(panel.getStyle().highlightColor));
+    }
+
+    @Test public void completionSingleLineHighlightCountsDisplayedCarriageReturns() {
+        CodeCompletionPopup popup = popup();
+        popup.setItems(Array.with(CodeCompletionItem.of("a\rb\nc")), "a\rb");
+        popup.draw(recording.batch, 1f);
+        assertEquals(5, recording.glyphs.size);
+        assertEquals(3, glyphsInColor(popup.getStyle().matchColor));
+        for (GlyphDraw glyph : recording.glyphs) assertEquals(recording.glyphs.first().y, glyph.y, 0f);
+    }
+
+    @Test public void completionDetailsFitBeforeTheScrollbarAndDoNotOverlapLabels() {
+        CodeCompletionPopup popup = popup();
+        popup.getStyle().maxWidth = 112f;
+        popup.getStyle().maxVisibleItems = 1;
+        popup.setItems(Array.with(CodeCompletionItem.of("a", com.lzt841.editor.completion.CodeCompletionItemKind.TEXT,
+            "very long detail"), CodeCompletionItem.of("second")), "");
+        popup.draw(recording.batch, 1f);
+        assertTrue(recording.glyphs.size > 2);
+        float labelRight = recording.glyphs.first().x + 8f;
+        assertTrue(recording.glyphs.get(1).x >= labelRight + popup.getStyle().detailGap);
+        for (GlyphDraw glyph : recording.glyphs) {
+            assertTrue(glyph.x + 8f <= popup.getWidth() - popup.getStyle().scrollbarWidth
+                - popup.getStyle().horizontalPadding + 0.01f);
+        }
+    }
+
+    @Test public void completionSupportsNarrowRowsAndAnOptionalEllipsisWithoutSplittingPairs() {
+        BitmapFont.BitmapFontData data = editor.getStyle().font.getData();
+        data.setGlyph('\uD83D', data.getGlyph('x'));
+        data.setGlyph('\uDE00', data.getGlyph('y'));
+        data.getGlyph('.').u = 0.5f;
+        CodeCompletionPopup popup = popup();
+        popup.getStyle().maxWidth = 32f;
+        popup.getStyle().ellipsis = null;
+        CodeCompletionItem item = CodeCompletionItem.of("\uD83D\uDE00a");
+        popup.setItems(Array.with(item), "\uD83D\uDE00");
+        popup.draw(recording.batch, 1f);
+        assertEquals(2, recording.glyphs.size);
+        assertEquals(2, glyphsInColor(popup.getStyle().matchColor));
+        assertEquals("\uD83D\uDE00a", item.insertText);
+        recording.glyphs.clear();
+        popup.getStyle().maxWidth = 24f;
+        popup.getStyle().ellipsis = "...";
+        popup.invalidateSize();
+        popup.draw(recording.batch, 1f);
+        assertEquals(1, recording.glyphs.size);
+        assertEquals(0.5f, recording.glyphs.first().u, 0f);
+        assertEquals(0, glyphsInColor(popup.getStyle().matchColor));
+    }
+
+    @Test public void completionRejectsOutsideClicksAndAcceptsTheBottomRowAtZero() {
+        CodeCompletionPopup popup = popup();
+        popup.setItems(Array.with(CodeCompletionItem.of("first"), CodeCompletionItem.of("last")), "");
+        InputListener listener = (InputListener) popup.getListeners().first();
+        final int[] activated = {0};
+        popup.setActivationListener(item -> activated[0]++);
+        assertFalse(listener.touchDown(null, 1f, popup.getHeight() + 0.1f, 0, 0));
+        assertFalse(listener.touchDown(null, 1f, -0.1f, 0, 0));
+        assertFalse(listener.touchDown(null, -0.1f, 1f, 0, 0));
+        assertTrue(listener.touchDown(null, 1f, 0f, 0, 0));
+        assertEquals(1, popup.getSelectedIndex());
+        listener.touchUp(null, popup.getWidth() + 1f, 0f, 0, 0);
+        assertEquals(0, activated[0]);
+        listener.touchUp(null, 1f, 0f, 0, 0);
+        assertEquals(1, activated[0]);
+    }
+
+    @Test public void popupAndHintRestoreStateWhenACustomDrawableThrows() {
+        BitmapFont font = editor.getStyle().font;
+        Color original = new Color(0.2f, 0.4f, 0.6f, 0.8f);
+        BaseDrawable bad = new BaseDrawable() {
+            @Override public void draw(Batch batch, float x, float y, float width, float height) {
+                batch.setColor(Color.RED);
+                font.setColor(Color.GREEN);
+                font.getData().setScale(3f);
+                font.getData().markupEnabled = false;
+                throw new IllegalStateException("expected");
+            }
+        };
+        CodeHintPanel panel = hintPanel();
+        panel.setText("hint");
+        panel.getStyle().background = bad;
+        CodeCompletionPopup popup = popup();
+        popup.setItems(Array.with(CodeCompletionItem.of("completion")), "");
+        popup.getStyle().background = bad;
+        for (Actor actor : new Actor[]{panel, popup}) {
+            recording.batch.setColor(original);
+            font.setColor(original);
+            font.getData().markupEnabled = true;
+            try { actor.draw(recording.batch, 0.4f); fail("custom draw must throw"); }
+            catch (IllegalStateException expected) { assertEquals("expected", expected.getMessage()); }
+            assertColor(original, recording.color);
+            assertEquals(original, font.getColor());
+            assertEquals(1f, font.getData().scaleX, 0f);
+            assertTrue(font.getData().markupEnabled);
+        }
+    }
+
+    @Test public void literalFoldPlaceholderKeepsSuffixHitTestingAlignedOutsideDraw() {
+        editor.getStyle().font.getData().markupEnabled = true;
+        editor.setFoldDisplayProvider((e, context) -> "[RED]a[]");
+        captureRows();
+        editor.setText("{\n hidden\n} suffix");
+        assertTrue(editor.toggleFoldAt(0));
+        draw();
+        Row suffix = rows.get(1);
+        assertTrue(suffix.suffix);
+        float localY = suffix.bottom - editor.getY() + suffix.height / 2f;
+        CodeEditorPosition position = editor.getPositionAtLocal(suffix.xs[2] - editor.getX(), localY, false);
+        assertNotNull(position);
+        assertEquals(suffix.line, position.line);
+        assertEquals(suffix.start + 2, position.column);
+        assertTrue(editor.getStyle().font.getData().markupEnabled);
+    }
+
+    @Test public void selectionOverlayStopsAtZeroAncestorAlphaAndAfterEditorRemoval() {
+        try (HandleScene scene = new HandleScene()) {
+            scene.overlay.draw(recording.batch, 1f);
+            Rect handle = recording.rects.first();
+            float x = handle.x + handle.width / 2f, y = handle.y + handle.height / 2f;
+            scene.parent.getColor().a = 0f;
+            recording.rects.clear();
+            scene.overlay.draw(recording.batch, 1f);
+            assertEquals(0, recording.rects.size);
+            assertNull(scene.overlay.hit(x, y, true));
+            scene.parent.getColor().a = 1f;
+            editor.remove();
+            scene.overlay.draw(recording.batch, 1f);
+            assertEquals(0, recording.rects.size);
+            assertNull(scene.overlay.hit(x, y, true));
+        }
+    }
+
+    private CodeHintPanel hintPanel() {
+        return new CodeHintPanel(CodeHintPanel.styleFrom(editor));
+    }
+
+    private CodeCompletionPopup popup() {
+        CodeCompletionPopup.CodeCompletionPopupStyle style = new CodeCompletionPopup.CodeCompletionPopupStyle();
+        style.font = editor.getStyle().font;
+        return new CodeCompletionPopup(style);
+    }
+
+    private int glyphsInColor(Color color) {
+        int count = 0;
+        for (GlyphDraw glyph : recording.glyphs) if (close(color, glyph.color)) count++;
+        return count;
+    }
+
+    private final class HandleScene implements AutoCloseable {
+        final Stage stage = new Stage(new ScreenViewport(), recording.batch);
+        final Group parent = new Group();
+        final Actor overlay;
+        HandleScene() {
+            stage.getViewport().update(640, 480, true);
+            stage.addActor(parent);
+            parent.addActor(editor);
+            BaseDrawable handle = new BaseDrawable() {
+                @Override public void draw(Batch batch, float x, float y, float width, float height) {
+                    batch.draw(pixel, x, y, width, height);
+                }
+            };
+            editor.getStyle().selectionHandleStart = handle;
+            editor.getStyle().selectionHandleEnd = handle;
+            editor.setInteractionMode(com.lzt841.editor.input.CodeEditorInteractionMode.TOUCH);
+            editor.setText("selection");
+            editor.setSelection(0, 0, 0, 3);
+            stage.setKeyboardFocus(editor);
+            editor.act(0f);
+            overlay = stage.getRoot().getChildren().peek();
+            assertNotSame(parent, overlay);
+            recording.rects.clear();
+        }
+        @Override public void close() { stage.dispose(); }
     }
 
     private static Color colorOf(float packed) {
@@ -930,10 +1353,11 @@ public class CodeEditorRenderingTest {
     }
 
     private static final class GlyphDraw {
-        final float x, y;
+        final float x, y, u;
         final Color color = new Color();
         GlyphDraw(float[] vertices, int at) {
             x = vertices[at]; y = vertices[at + 1];
+            u = vertices[at + 3];
             Color.abgr8888ToColor(color, vertices[at + 2]);
         }
     }

@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+## v1.5.3 — 2026-11-30
+
+### Improved
+
+- The default completion rows now fit long labels and right-aligned details inside their padding and
+  scrollbar. A configurable `CodeCompletionPopupStyle.ellipsis` (default `"..."`, null/empty for no
+  marker) truncates at complete code point boundaries; candidate insertion text remains unchanged.
+  Label and detail line separators are displayed as spaces.
+- Hover, documentation and parameter hints cache per-row glyph layouts. Wrapping uses bounded
+  exponential probes and a binary search rather than measuring every growing prefix; repeated draws
+  and highlight-only updates reuse geometry. Width, padding, spacing and font-scale changes refresh
+  hint geometry, with `invalidateLayout()` available for explicit font-metric changes.
+
+### Fixed
+
+- Hint highlights now use source UTF-16 offsets across LF, CRLF, CR, blank lines and soft wraps.
+  Wrapping and highlight boundaries keep surrogate pairs together. Applying a hint or completion
+  prefix colour no longer loses kerning or moves following glyphs.
+- Editor code and provider text render bracket markup literally when a host shares a markup-enabled
+  font. Measurements outside draw, including collapsed-fold suffix hit tests, use the same policy.
+- Editor, hint and completion draws restore batch tint and shared font state, including exception
+  paths. Custom row callbacks also restore the font's markup flag before the next layer.
+- Touch handles compute the editor's current ancestor alpha without multiplying the stage root's
+  alpha twice. Hiding an ancestor, fading it to zero, or removing the editor immediately prevents
+  overlay drawing and hit testing, even before the next `act()`.
+- Completion clicks just outside the actor no longer select or activate a row. The bottom edge maps
+  to the final visible row, and invalidating a shortened item list clamps its selection and scroll.
+
+### Validation and distribution
+
+- All 594 core tests passed across 46 classes, including 21 new rendering regressions (64 rendering
+  tests total) for source offsets, kerning, Unicode boundaries, fitting, shared font isolation,
+  exception recovery, layout reuse and touch overlay visibility/alpha.
+- Core build and local Maven publication, desktop Java/test compilation and Android debug Java
+  compilation passed. Generated and visually inspected both hidden-window OpenGL reference sheets;
+  the new popup sheet covers ellipsis, details, multiline highlights, parent fades and literal markup.
+- Physical Android touch/GPU behavior and IME composition remain device validation items. Touch
+  overlays under scaled or rotated ancestor groups are not covered by this release.
+- Git tag and JitPack version: `v1.5.3`; Gradle publication version: `1.5.3`.
+
 ## v1.5.2 — 2026-11-26
 
 ### Fixed

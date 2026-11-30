@@ -3,12 +3,14 @@ package com.lzt841.editor.hints;
 import com.badlogic.gdx.graphics.Color;
 import com.badlogic.gdx.graphics.g2d.Batch;
 import com.badlogic.gdx.graphics.g2d.BitmapFont;
+import com.badlogic.gdx.graphics.g2d.BitmapFontCache;
 import com.badlogic.gdx.graphics.g2d.GlyphLayout;
 import com.badlogic.gdx.scenes.scene2d.Actor;
 import com.badlogic.gdx.scenes.scene2d.Stage;
 import com.badlogic.gdx.scenes.scene2d.utils.Drawable;
 import com.badlogic.gdx.utils.Array;
 import com.lzt841.editor.CodeEditor;
+import com.lzt841.editor.internal.LiteralTextLayout;
 
 /**
  * A small floating text panel, used for both hover tooltips and parameter hints.
@@ -38,13 +40,18 @@ public class CodeHintPanel extends Actor {
         public float textBaselineOffset = -6f;
     }
 
-    private final Array<String> wrappedLines = new Array<>();
+    private final Array<HintLine> wrappedLines = new Array<>();
     private final GlyphLayout glyphLayout = new GlyphLayout();
     private final Color drawTint = new Color(Color.WHITE);
+    private final Color textTint = new Color();
+    private final Color highlightTint = new Color();
     private CodeHintPanelStyle style;
     private String text = "";
     private int highlightStart = -1;
     private int highlightEnd = -1;
+    private BitmapFont layoutFont;
+    private float layoutScaleX, layoutScaleY, layoutLineHeight;
+    private float layoutMaxWidth, layoutHorizontalPadding, layoutVerticalPadding, layoutLineSpacing;
 
     /**
      * A style derived from the editor's own, so a panel matches the code it floats over without any
@@ -80,11 +87,6 @@ public class CodeHintPanel extends Actor {
         batch.setColor(drawTint);
     }
 
-    /** Sets the font colour multiplied by this actor's colour and parent alpha, for use while drawing. */
-    private void setFontColor(Color color) {
-        style.font.setColor(color.r * drawTint.r, color.g * drawTint.g, color.b * drawTint.b, color.a * drawTint.a);
-    }
-
     public void setStyle(CodeHintPanelStyle style) {
         if (style == null || style.font == null) {
             throw new IllegalArgumentException("CodeHintPanelStyle and its font must not be null");
@@ -107,14 +109,18 @@ public class CodeHintPanel extends Actor {
     }
 
     /**
-     * Sets the text and highlights {@code [highlightStart, highlightEnd)} within it. The highlight is
-     * only applied on the wrapped line that contains it.
+     * Sets the text and highlights {@code [highlightStart, highlightEnd)} using source UTF-16 offsets,
+     * including line separators. Highlights can span hard or soft breaks. A boundary inside a surrogate
+     * pair expands to include that complete code point. Negative/reversed ranges disable highlighting.
      */
     public void setText(String text, int highlightStart, int highlightEnd) {
-        this.text = text == null ? "" : text;
+        String next = text == null ? "" : text;
+        boolean changed = !this.text.equals(next);
+        this.text = next;
         this.highlightStart = highlightStart;
         this.highlightEnd = highlightEnd;
-        rewrap();
+        if (changed || layoutMetricsChanged()) rewrap();
+        else updateHighlights();
     }
 
     public boolean isEmpty() {
@@ -149,129 +155,132 @@ public class CodeHintPanel extends Actor {
     /** Re-wraps the text and resizes the actor to fit. */
     private void rewrap() {
         wrappedLines.clear();
+        layoutFont = style.font;
+        layoutScaleX = style.font.getData().scaleX;
+        layoutScaleY = style.font.getData().scaleY;
+        layoutLineHeight = style.font.getLineHeight();
+        layoutMaxWidth = style.maxWidth;
+        layoutHorizontalPadding = style.horizontalPadding;
+        layoutVerticalPadding = style.verticalPadding;
+        layoutLineSpacing = style.lineSpacing;
         if (text.isEmpty()) {
             setSize(0f, 0f);
             return;
         }
 
-        float contentLimit = Math.max(40f, style.maxWidth - style.horizontalPadding * 2f);
+        float contentLimit = Math.max(1f, style.maxWidth - style.horizontalPadding * 2f);
         int lineStart = 0;
         while (lineStart <= text.length()) {
-            int hardBreak = text.indexOf('\n', lineStart);
-            int lineEnd = hardBreak < 0 ? text.length() : hardBreak;
-            wrapSegment(text.substring(lineStart, lineEnd), contentLimit);
-            if (hardBreak < 0) {
-                break;
-            }
-            lineStart = hardBreak + 1;
+            int lineEnd = lineStart;
+            while (lineEnd < text.length() && text.charAt(lineEnd) != '\n' && text.charAt(lineEnd) != '\r') lineEnd++;
+            wrapSegment(lineStart, lineEnd, contentLimit);
+            if (lineEnd == text.length()) break;
+            lineStart = lineEnd + 1;
+            if (text.charAt(lineEnd) == '\r' && lineStart < text.length() && text.charAt(lineStart) == '\n') lineStart++;
         }
 
         float widest = 0f;
         for (int i = 0; i < wrappedLines.size; i++) {
-            widest = Math.max(widest, measure(wrappedLines.get(i)));
+            widest = Math.max(widest, wrappedLines.get(i).layout.width);
         }
         float lineHeight = style.font.getLineHeight() + style.lineSpacing;
         setSize(
             widest + style.horizontalPadding * 2f,
             wrappedLines.size * lineHeight + style.verticalPadding * 2f
         );
+        updateHighlights();
     }
 
-    /** Greedy word wrap, falling back to a hard character break for a word that cannot fit. */
-    private void wrapSegment(String segment, float limit) {
-        if (segment.isEmpty()) {
-            wrappedLines.add("");
+    /** Rebuilds cached geometry after editing style metrics or changing a shared font's scale. */
+    public void invalidateLayout() {
+        rewrap();
+    }
+
+    private boolean layoutMetricsChanged() {
+        return layoutFont != style.font || layoutScaleX != style.font.getData().scaleX
+            || layoutScaleY != style.font.getData().scaleY || layoutLineHeight != style.font.getLineHeight()
+            || layoutMaxWidth != style.maxWidth || layoutHorizontalPadding != style.horizontalPadding
+            || layoutVerticalPadding != style.verticalPadding || layoutLineSpacing != style.lineSpacing;
+    }
+
+    /** Greedy word wrap, preserving source offsets and whole code points. */
+    private void wrapSegment(int start, int end, float limit) {
+        if (start == end) {
+            addLine(start, end);
             return;
         }
-        int start = 0;
-        while (start < segment.length()) {
-            int lastBreak = -1;
-            int index = start;
-            while (index < segment.length()) {
-                if (measure(segment.substring(start, index + 1)) > limit) {
-                    break;
+        while (start < end) {
+            int fit = LiteralTextLayout.fittingEnd(style.font, text, start, end, limit, glyphLayout);
+            int breakAt = fit;
+            if (fit < end) {
+                for (int at = fit - 1; at >= start; at--) {
+                    if (text.charAt(at) == ' ') { breakAt = at + 1; break; }
                 }
-                if (segment.charAt(index) == ' ') {
-                    lastBreak = index + 1;
-                }
-                index++;
             }
-            if (index >= segment.length()) {
-                wrappedLines.add(segment.substring(start));
-                return;
-            }
-            int breakAt = lastBreak > start ? lastBreak : Math.max(start + 1, index);
-            wrappedLines.add(segment.substring(start, breakAt));
+            if (breakAt == start) breakAt = start + Character.charCount(text.codePointAt(start));
+            addLine(start, breakAt);
             start = breakAt;
         }
     }
 
-    private float measure(String value) {
-        if (value == null || value.isEmpty()) {
-            return 0f;
+    private void addLine(int start, int end) {
+        HintLine line = new HintLine(start, end);
+        LiteralTextLayout.setText(line.layout, style.font, text, start, end);
+        wrappedLines.add(line);
+    }
+
+    private void updateHighlights() {
+        boolean enabled = highlightStart >= 0 && highlightEnd > highlightStart;
+        int from = LiteralTextLayout.floorBoundary(text, Math.min(text.length(), Math.max(0, highlightStart)));
+        int to = LiteralTextLayout.ceilBoundary(text, Math.min(text.length(), Math.max(0, highlightEnd)));
+        for (HintLine line : wrappedLines) {
+            line.highlightFrom = line.highlightTo = 0;
+            if (enabled && from < line.end && to > line.start) {
+                line.highlightFrom = LiteralTextLayout.glyphIndex(style.font, text, line.start, Math.max(line.start, from));
+                line.highlightTo = LiteralTextLayout.glyphIndex(style.font, text, line.start, Math.min(line.end, to));
+            }
         }
-        glyphLayout.setText(style.font, value);
-        return glyphLayout.width;
     }
 
     @Override
     public void draw(Batch batch, float parentAlpha) {
+        if (layoutMetricsChanged()) rewrap();
         if (wrappedLines.size == 0) {
             return;
         }
-        applyTint(batch, parentAlpha);
-        if (style.background != null) {
-            style.background.draw(batch, getX(), getY(), getWidth(), getHeight());
-        }
-
-        float lineHeight = style.font.getLineHeight() + style.lineSpacing;
-        // Same baseline rule the editor uses for its rows: row bottom + line height + offset.
-        float firstRowBottom = getY() + getHeight() - style.verticalPadding - lineHeight;
-        float baseline = firstRowBottom + lineHeight + style.textBaselineOffset;
-        int consumed = 0;
-        for (int i = 0; i < wrappedLines.size; i++) {
-            String line = wrappedLines.get(i);
-            float x = getX() + style.horizontalPadding;
-            drawLine(batch, line, consumed, x, baseline - i * lineHeight);
-            consumed += line.length();
+        float callerColor = batch.getPackedColor();
+        BitmapFont font = style.font;
+        Color fontColor = font.getColor();
+        float r = fontColor.r, g = fontColor.g, b = fontColor.b, a = fontColor.a;
+        float scaleX = font.getData().scaleX, scaleY = font.getData().scaleY;
+        boolean markup = font.getData().markupEnabled;
+        try {
+            applyTint(batch, parentAlpha);
+            if (style.background != null) style.background.draw(batch, getX(), getY(), getWidth(), getHeight());
+            textTint.set(style.textColor).mul(drawTint);
+            highlightTint.set(style.highlightColor).mul(drawTint);
+            float lineHeight = style.font.getLineHeight() + style.lineSpacing;
+            float baseline = getY() + getHeight() - style.verticalPadding + style.textBaselineOffset;
+            BitmapFontCache cache = style.font.getCache();
+            for (int i = 0; i < wrappedLines.size; i++) {
+                HintLine line = wrappedLines.get(i);
+                cache.setText(line.layout, getX() + style.horizontalPadding, baseline - i * lineHeight);
+                cache.setColors(textTint);
+                if (line.highlightTo > line.highlightFrom) cache.setColors(highlightTint, line.highlightFrom, line.highlightTo);
+                cache.draw(batch);
+            }
+        } finally {
+            batch.setPackedColor(callerColor);
+            font.setColor(r, g, b, a);
+            font.getData().markupEnabled = markup;
+            if (font.getData().scaleX != scaleX || font.getData().scaleY != scaleY) font.getData().setScale(scaleX, scaleY);
         }
     }
 
-    /** Draws one wrapped line, splitting it where the highlight range crosses it. */
-    private void drawLine(Batch batch, String line, int lineOffset, float x, float baseline) {
-        int localStart = highlightStart - lineOffset;
-        int localEnd = highlightEnd - lineOffset;
-        boolean hasHighlight = highlightStart >= 0
-            && highlightEnd > highlightStart
-            && localEnd > 0
-            && localStart < line.length();
-
-        if (!hasHighlight) {
-            setFontColor(style.textColor);
-            style.font.draw(batch, line, x, baseline);
-            return;
-        }
-
-        int from = Math.max(0, localStart);
-        int to = Math.min(line.length(), localEnd);
-        String head = line.substring(0, from);
-        String middle = line.substring(from, to);
-        String tail = line.substring(to);
-
-        float cursorX = x;
-        if (!head.isEmpty()) {
-            setFontColor(style.textColor);
-            style.font.draw(batch, head, cursorX, baseline);
-            cursorX += measure(head);
-        }
-        if (!middle.isEmpty()) {
-            setFontColor(style.highlightColor);
-            style.font.draw(batch, middle, cursorX, baseline);
-            cursorX += measure(middle);
-        }
-        if (!tail.isEmpty()) {
-            setFontColor(style.textColor);
-            style.font.draw(batch, tail, cursorX, baseline);
-        }
+    private static final class HintLine {
+        final int start, end;
+        final GlyphLayout layout = new GlyphLayout();
+        int highlightFrom, highlightTo;
+        HintLine(int start, int end) { this.start = start; this.end = end; }
     }
 }

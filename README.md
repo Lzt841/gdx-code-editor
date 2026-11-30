@@ -38,11 +38,11 @@ See [the implementation review](docs/EDITOR_REVIEW.md) for current limitations a
 - Undoable uppercase/lowercase selection and trailing-whitespace cleanup extension
 - Whole-line move, duplicate and delete commands, preserving caret and selection direction
 - Optional line-comment toggling with configurable language prefixes and Ctrl/Command+/
-- Code completion with a built-in popup and documentation side panel
+- Code completion with fitted labels/details, configurable ellipsis and a documentation side panel
 - Multiple named completion sources with async merging, cancellation and scoped extension registration
 - Reusable snippet-pack extensions with conditional availability and independent unload
 - Snippets with placeholder tabbing, mirrored stops, choices and variables
-- Hover tooltips and parameter hints
+- Hover tooltips and parameter hints with cached wrapping and multiline parameter highlights
 - Optional go-to-line/column dialog with validated 1-based input, fold reveal and Ctrl/Command+G
 - Go to definition, find references and rename, with a word-level fallback
 - Pluggable document/selection formatting with async cancellation, atomic edits and a strict JSON provider
@@ -73,6 +73,9 @@ See [the implementation review](docs/EDITOR_REVIEW.md) for current limitations a
 ### Rendering aids and custom row layers
 ![Whitespace, rulers, light/dark themes, wrapped rows and fold suffix decorations](images/rendering-effects.png)
 
+### Completion, multiline hints and shared font rendering
+![Fitted completion labels and details, multiline highlights, parent fades and literal markup](images/popup-effects.png)
+
 ### Java editing and context menu
 ![Java editor with search](images/img.png)
 
@@ -100,7 +103,7 @@ Add the dependency:
 
 ```gradle
 dependencies {
-    implementation 'com.github.Lzt841:gdx-code-editor:v1.5.2'
+    implementation 'com.github.Lzt841:gdx-code-editor:v1.5.3'
 }
 ```
 
@@ -113,7 +116,7 @@ repositories {
 }
 
 dependencies {
-    implementation("com.github.Lzt841:gdx-code-editor:v1.5.2")
+    implementation("com.github.Lzt841:gdx-code-editor:v1.5.3")
 }
 ```
 
@@ -969,15 +972,16 @@ gutter, but do not include custom scissor insets.
 The background callback precedes selection/text; foreground follows text, markers and diagnostics,
 before the caret and gutter. During callbacks the batch colour is the editor's own tint (actor colour
 times parent alpha); multiply your colours by `batch.getColor()` to fade with the editor. Batch tint
-and font color/scale are restored after each callback,
+and font color/scale/markup are restored after each callback,
 including exceptions. Callbacks must not edit the document or change batch transform, projection,
 shader, blending or begin/end state. Defer edits to the next `act`. Registration changes are safe
 during callbacks and take effect on the next callback pass; renderer resources belong to the host.
 
 The desktop **Rendering** sample demonstrates these effects with alternating row backgrounds and
 TODO underlines. Android has touch controls for the same built-in effects and a row-layer example.
-An optional desktop OpenGL smoke check generates a reference sheet in
-`build/rendering-snapshots/rendering-effects.png`:
+An optional desktop OpenGL smoke check generates two reference sheets in
+`build/rendering-snapshots/`: `rendering-effects.png` for editor layers and `popup-effects.png` for
+completion, multiline hints, parent fades and literal markup with a shared font:
 
 ```shell
 ./gradlew :lwjgl3:renderingSnapshot
@@ -1814,6 +1818,25 @@ new CodeCompletionController(editor, new KeywordCompletionProvider("if", "else",
 Customise the popup through `CodeCompletionPopup.CodeCompletionPopupStyle`, or subclass it and
 override `drawItem`.
 
+The default rows fit labels and right-aligned details inside the padding and scrollbar, preserving
+kerning across the matched-prefix colour boundary. Long text ends in `...`; set `ellipsis` to a
+different marker, or to `null`/`""` to truncate without one. Fitting keeps UTF-16 surrogate pairs
+together. Line separators in a label or detail appear as spaces; the candidate's `insertText` stays
+unchanged. The editor, completion list and hint panels display square-bracket markup literally even
+when the shared `BitmapFont` has `markupEnabled = true` for other widgets.
+
+```java
+CodeCompletionPopup popup = completion.getPopup();
+popup.getStyle().maxWidth = 420f;
+popup.getStyle().ellipsis = "...";
+popup.invalidateSize(); // Also call after changing font metrics or the mutable item array.
+```
+
+Row geometry is cached between draws and rebuilt by `invalidateSize()`, `setItems()` or `setStyle()`.
+The default row also detects changes to its available width and font scale. Popup drawing restores
+the caller's batch tint and shared font colour, scale and markup flag, including after a custom
+drawable or `drawItem` throws. A custom `drawItem` owns its own fitting and clipping.
+
 ### Completion Sources and Extension Packs
 
 The existing `(editor, myProvider)` constructor still uses exactly that provider. Use the shared
@@ -2019,6 +2042,13 @@ public void provideSignatureHelp(CodeEditor editor, CodeEditorPosition position,
 
 `parseParenthesised` splits parameters on top-level commas, so generics, nested calls and string
 defaults are handled, and the active one is highlighted in the panel.
+
+`CodeHintPanel.setText(text, start, end)` uses source UTF-16 offsets, including LF, CRLF and CR
+separators. Highlights can span hard breaks, blank lines and soft wraps without shifting glyphs;
+boundaries inside a surrogate pair expand to the complete pair. Updating only the highlight reuses
+the text geometry. The panel detects changes to width, padding, line spacing and font scale on
+`setText()`/draw; call `invalidateLayout()` after editing glyph metrics, or when its new size is needed
+immediately before positioning. Drawing restores the caller's batch tint and shared font state.
 
 ## Navigation
 
